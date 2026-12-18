@@ -30,7 +30,7 @@ func TestHandleMessageStalledData(t *testing.T) {
 		}
 		defer conn.Close()
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-		serverDone <- serveStalledData(conn, accepted)
+		serverDone <- serveData(conn, accepted, true)
 	}()
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -72,7 +72,93 @@ func TestHandleMessageStalledData(t *testing.T) {
 	}
 }
 
-func serveStalledData(conn net.Conn, accepted chan<- struct{}) error {
+// Normal SMTP delivery should still complete when the relay acknowledges DATA.
+func TestHandleMessageAcknowledgedData(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan struct{})
+	serverDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		serverDone <- serveData(conn, accepted, false)
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	channel, err := InitChannel(ctx, &Config{
+		SMTP: SMTP{Host: listener.Addr().String()},
+		From: "sender@example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer channel.smtpClient.Close()
+	if err := channel.HandleMessage(&messages.Email{
+		Recipients: []string{"recipient@example.com"},
+		Subject:    "Test",
+		Content:    "Test message",
+	}); err != nil {
+		t.Fatalf("normal SMTP delivery failed: %v", err)
+	}
+	select {
+	case <-accepted:
+	default:
+		t.Fatal("relay did not receive DATA")
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatalf("SMTP stub failed: %v", err)
+	}
+}
+
+// The socket deadline must apply before the SMTP greeting as well as to DATA.
+func TestInitChannelStalledGreeting(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		// Never send the SMTP greeting; wait until the client closes the socket.
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	channel, err := InitChannel(ctx, &Config{SMTP: SMTP{Host: listener.Addr().String()}})
+	if channel != nil {
+		channel.smtpClient.Close()
+	}
+	var timeout net.Error
+	if !errors.As(err, &timeout) || !timeout.Timeout() {
+		t.Fatalf("expected a timeout waiting for the SMTP greeting, got %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("connection consumed the caller's entire deadline")
+	}
+	select {
+	case <-serverDone:
+	case <-ctx.Done():
+		t.Fatal("client did not close stalled connection")
+	}
+}
+
+func serveData(conn net.Conn, accepted chan<- struct{}, stall bool) error {
 	if _, err := io.WriteString(conn, "220 localhost ESMTP\r\n"); err != nil {
 		return err
 	}
@@ -97,10 +183,20 @@ func serveStalledData(conn net.Conn, accepted chan<- struct{}) error {
 				}
 				if line == ".\r\n" {
 					close(accepted)
-					_, err = reader.ReadByte()
-					return err
+					if stall {
+						_, err = reader.ReadByte()
+						return err
+					}
+					_, err = io.WriteString(conn, "250 Queued\r\n")
+					if err != nil {
+						return err
+					}
+					break
 				}
 			}
+		case line == "QUIT\r\n":
+			_, err = io.WriteString(conn, "221 Bye\r\n")
+			return err
 		default:
 			_, err = io.WriteString(conn, "500 Unexpected command\r\n")
 		}
