@@ -1,16 +1,23 @@
 package smtp
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"net"
 	"net/smtp"
+	"time"
 
 	"github.com/zitadel/logging"
 
 	"github.com/zitadel/zitadel/internal/notification/channels"
 	"github.com/zitadel/zitadel/internal/notification/messages"
 	"github.com/zitadel/zitadel/internal/zerrors"
+)
+
+const (
+	smtpTimeout              = 30 * time.Second
+	projectionFailureReserve = time.Second
 )
 
 var _ channels.NotificationChannel = (*Email)(nil)
@@ -22,8 +29,8 @@ type Email struct {
 	replyToAddress string
 }
 
-func InitChannel(cfg *Config) (*Email, error) {
-	client, err := cfg.SMTP.connectToSMTP(cfg.Tls)
+func InitChannel(ctx context.Context, cfg *Config) (*Email, error) {
+	client, err := cfg.SMTP.connectToSMTP(ctx, cfg.Tls)
 	if err != nil {
 		logging.New().WithError(err).Error("could not connect to smtp")
 		return nil, err
@@ -84,16 +91,25 @@ func (email *Email) HandleMessage(message channels.Message) error {
 	return email.smtpClient.Quit()
 }
 
-func (smtpConfig SMTP) connectToSMTP(tlsRequired bool) (client *smtp.Client, err error) {
+func (smtpConfig SMTP) connectToSMTP(ctx context.Context, tlsRequired bool) (client *smtp.Client, err error) {
 	host, _, err := net.SplitHostPort(smtpConfig.Host)
 	if err != nil {
 		return nil, zerrors.ThrowInternal(err, "EMAIL-spR56", "Errors.SMTP.CouldNotSplit")
 	}
 
+	deadline := time.Now().Add(smtpTimeout)
+	if callerDeadline, ok := ctx.Deadline(); ok {
+		// Legacy notifications send inside a projection transaction. Leave time
+		// for its failure count and state to be recorded with the caller's context.
+		reserve := min(projectionFailureReserve, time.Until(callerDeadline)/2)
+		if candidate := callerDeadline.Add(-reserve); candidate.Before(deadline) {
+			deadline = candidate
+		}
+	}
 	if !tlsRequired {
-		client, err = smtpConfig.getSMTPClient()
+		client, err = smtpConfig.getSMTPClient(ctx, host, deadline)
 	} else {
-		client, err = smtpConfig.getSMTPClientWithTls(host)
+		client, err = smtpConfig.getSMTPClientWithTls(ctx, host, deadline)
 	}
 	if err != nil {
 		return nil, err
@@ -101,40 +117,65 @@ func (smtpConfig SMTP) connectToSMTP(tlsRequired bool) (client *smtp.Client, err
 
 	err = smtpConfig.smtpAuth(client, host)
 	if err != nil {
+		client.Close()
 		return nil, err
 	}
 	return client, nil
 }
 
-func (smtpConfig SMTP) getSMTPClient() (*smtp.Client, error) {
-	client, err := smtp.Dial(smtpConfig.Host)
+func (smtpConfig SMTP) dial(ctx context.Context, deadline time.Time) (net.Conn, error) {
+	dialer := net.Dialer{Deadline: deadline}
+	conn, err := dialer.DialContext(ctx, "tcp", smtpConfig.Host)
 	if err != nil {
+		return nil, err
+	}
+	// Bound the greeting, TLS handshake, authentication and every SMTP command,
+	// including the final DATA response, by the same absolute deadline.
+	if err := conn.SetDeadline(deadline); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (smtpConfig SMTP) getSMTPClient(ctx context.Context, host string, deadline time.Time) (*smtp.Client, error) {
+	conn, err := smtpConfig.dial(ctx, deadline)
+	if err != nil {
+		return nil, zerrors.ThrowInternal(err, "EMAIL-skwos", "Errors.SMTP.CouldNotDial")
+	}
+	client, err := smtp.NewClient(conn, host)
+	if err != nil {
+		conn.Close()
 		return nil, zerrors.ThrowInternal(err, "EMAIL-skwos", "Errors.SMTP.CouldNotDial")
 	}
 	return client, nil
 }
 
-func (smtpConfig SMTP) getSMTPClientWithTls(host string) (*smtp.Client, error) {
-	conn, err := tls.Dial("tcp", smtpConfig.Host, &tls.Config{})
-
-	if errors.As(err, &tls.RecordHeaderError{}) {
-		logging.OnError(err).Warn("could not connect using normal tls. trying starttls instead...")
-		return smtpConfig.getSMTPClientWithStartTls(host)
-	}
-
+func (smtpConfig SMTP) getSMTPClientWithTls(ctx context.Context, host string, deadline time.Time) (*smtp.Client, error) {
+	conn, err := smtpConfig.dial(ctx, deadline)
 	if err != nil {
 		return nil, zerrors.ThrowInternal(err, "EMAIL-sl39s", "Errors.SMTP.CouldNotDialTLS")
 	}
+	tlsConn := tls.Client(conn, &tls.Config{ServerName: host})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		if errors.As(err, &tls.RecordHeaderError{}) {
+			logging.OnError(err).Warn("could not connect using normal tls. trying starttls instead...")
+			return smtpConfig.getSMTPClientWithStartTls(ctx, host, deadline)
+		}
+		return nil, zerrors.ThrowInternal(err, "EMAIL-sl39s", "Errors.SMTP.CouldNotDialTLS")
+	}
 
-	client, err := smtp.NewClient(conn, host)
+	client, err := smtp.NewClient(tlsConn, host)
 	if err != nil {
+		conn.Close()
 		return nil, zerrors.ThrowInternal(err, "EMAIL-skwi4", "Errors.SMTP.CouldNotCreateClient")
 	}
-	return client, err
+	return client, nil
 }
 
-func (smtpConfig SMTP) getSMTPClientWithStartTls(host string) (*smtp.Client, error) {
-	client, err := smtpConfig.getSMTPClient()
+func (smtpConfig SMTP) getSMTPClientWithStartTls(ctx context.Context, host string, deadline time.Time) (*smtp.Client, error) {
+	client, err := smtpConfig.getSMTPClient(ctx, host, deadline)
 	if err != nil {
 		return nil, err
 	}
@@ -142,6 +183,7 @@ func (smtpConfig SMTP) getSMTPClientWithStartTls(host string) (*smtp.Client, err
 	if err := client.StartTLS(&tls.Config{
 		ServerName: host,
 	}); err != nil {
+		client.Close()
 		return nil, zerrors.ThrowInternal(err, "EMAIL-guvsQ", "Errors.SMTP.CouldNotStartTLS")
 	}
 	return client, nil
@@ -167,8 +209,8 @@ func (smtpConfig SMTP) smtpAuth(client *smtp.Client, host string) error {
 	return nil
 }
 
-func TestConfiguration(cfg *Config, testEmail string) error {
-	client, err := cfg.SMTP.connectToSMTP(cfg.Tls)
+func TestConfiguration(ctx context.Context, cfg *Config, testEmail string) error {
+	client, err := cfg.SMTP.connectToSMTP(ctx, cfg.Tls)
 	if err != nil {
 		return err
 	}

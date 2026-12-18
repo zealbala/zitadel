@@ -27,7 +27,7 @@ func EmailChannels(
 ) (chain *Chain, err error) {
 	channels := make([]channels.NotificationChannel, 0, 3)
 	if emailConfig.SMTPConfig != nil {
-		p, err := smtp.InitChannel(emailConfig.SMTPConfig)
+		p, err := smtp.InitChannel(ctx, emailConfig.SMTPConfig)
 		logging.WithFields(
 			"instance", authz.GetInstance(ctx).InstanceID(),
 		).OnError(err).Debug("initializing SMTP channel failed")

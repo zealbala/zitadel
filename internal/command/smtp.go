@@ -546,7 +546,7 @@ func (c *Commands) TestSMTPConfig(ctx context.Context, instanceID, id, email str
 	}
 
 	// Try to send an email
-	err := smtp.TestConfiguration(config, email)
+	err := smtp.TestConfiguration(ctx, config, email)
 	if err != nil {
 		return err
 	}
@@ -616,7 +616,7 @@ func (c *Commands) TestSMTPConfigById(ctx context.Context, instanceID, id, email
 	}
 
 	// Try to send an email
-	err = smtp.TestConfiguration(smtpConfig, email)
+	err = smtp.TestConfiguration(ctx, smtpConfig, email)
 	if err != nil {
 		return err
 	}
